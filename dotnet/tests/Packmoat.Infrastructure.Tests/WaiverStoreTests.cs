@@ -107,15 +107,14 @@ public class WaiverStoreTests : WaiverStoreContract
     }
 
     [Fact]
-    public async Task Why_migration_20_adds_the_checked_column_last_an_error_after_a_checked_add_column_is_not_reported()
+    public async Task Why_migration_20_adds_the_checked_column_last_an_error_after_a_checked_add_column_is_now_reported()
     {
-        // Microsoft.Data.Sqlite does not report an error from a statement that follows an ADD COLUMN with a CHECK in the same command text
-        // (found while writing the test above). So a migration puts such an ADD COLUMN last, where its own failure is reported. If this
-        // ever starts throwing, the library changed and the ordering rule can be relaxed.
+        // Microsoft.Data.Sqlite up to 10.0.15 did not report an error from a statement that follows an ADD COLUMN with a CHECK in the same
+        // command text (found while writing the test above), so migration 20 puts such an ADD COLUMN last. 10.0.16 reports it; this pins that.
         await using var t = new TestDb();
         await t.Db.MigrateAsync(19);
-        await ExecAsync(t.Db, "ALTER TABLE waivers ADD COLUMN probe TEXT CHECK(probe IN ('a')); ALTER TABLE waivers ADD COLUMN reason TEXT;");   // reason exists: should fail
-        Assert.Equal(1L, await ScalarAsync(t.Db, "SELECT COUNT(*) FROM pragma_table_info('waivers') WHERE name='probe'"));
+        await Assert.ThrowsAsync<SqliteException>(() =>
+            ExecAsync(t.Db, "ALTER TABLE waivers ADD COLUMN probe TEXT CHECK(probe IN ('a')); ALTER TABLE waivers ADD COLUMN reason TEXT;"));   // reason exists
     }
 
     [Fact]

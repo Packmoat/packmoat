@@ -1,0 +1,83 @@
+name: Bug report
+description: Something in Packmoat does not work as documented.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report.
+        Do not use this form for a security problem. Report it privately: see [SECURITY.md](https://github.com/Packmoat/packmoat/blob/main/SECURITY.md).
+        Do not paste tokens, connection strings, keys or other secrets. Remove them from logs first.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you see? What did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows the problem.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Packmoat version
+      description: The release or image tag, for example 0.1.0. For an image, give the digest if you can.
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How you run Packmoat
+      options:
+        - One server with Docker
+        - Behind my own HTTPS proxy or load balancer
+        - Kubernetes (Helm chart)
+        - Azure Container Apps
+        - Google Cloud Run
+        - AWS ECS on Fargate
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options:
+        - SQLite
+        - PostgreSQL
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant server log lines. Remove secrets first.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Settings you changed, your NuGet client and its version, and so on.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the existing issues.
+          required: true
+        - label: This is not a security problem, and I removed all secrets.
+          required: true

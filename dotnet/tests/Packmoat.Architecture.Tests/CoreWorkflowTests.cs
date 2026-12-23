@@ -371,45 +371,62 @@ public class CoreWorkflowTests
         Regex.IsMatch(problem, @"^line \d+: a secret or token: password: \$\{\{ secrets\.GITHUB_TOKEN \}\}$", RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// The workflows that may write anything, each with the one job that may and that job's whole permissions block, exactly: the
-    /// publisher (packages for the image, an identity token to sign, attestations for its SBOM and provenance); the releaser (packages, to retag that image); CodeQL (security events, to
-    /// upload its findings); and Scorecard (security events, and an identity token to publish its results). See <see cref="WriterProblems"/>.
+    /// <see cref="Publisher"/>'s three jobs, in order, and each one's whole permissions block: build pushes the image by digest; sbom only
+    /// reads (it runs syft over the pushed images, which the registry serves to anyone); publish signs, attests and tags.
     /// </summary>
-    private static readonly Dictionary<string, (string Job, string[] Permissions)> Writers = new()
+    private static readonly (string Job, string[] Permissions)[] PublisherPermissions =
+    [
+        ("build", ["contents: read", "packages: write"]),
+        ("sbom", ["contents: read"]),
+        ("publish", ["contents: read", "packages: write", "id-token: write", "attestations: write"]),
+    ];
+
+    /// <summary>
+    /// The workflows that may write anything, each with its jobs that set permissions, in order, and each such job's whole permissions
+    /// block, exactly: the publisher (<see cref="PublisherPermissions"/>: packages for the image, an identity token to sign, attestations
+    /// for its SBOMs and provenance, and a read-only job for the SBOMs); the releaser (packages, to retag that image); CodeQL (security
+    /// events, to upload its findings); and Scorecard (security events, and an identity token to publish its results). See <see cref="WriterProblems"/>.
+    /// </summary>
+    private static readonly Dictionary<string, (string Job, string[] Permissions)[]> Writers = new()
     {
-        [Publisher] = ("publish", ["contents: read", "packages: write", "id-token: write", "attestations: write"]),
-        [Releaser] = ("retag", ["contents: read", "packages: write"]),
-        ["codeql.yml"] = ("codeql", ["contents: read", "security-events: write"]),
-        ["scorecard.yml"] = ("scorecard", ["contents: read", "security-events: write", "id-token: write"]),
+        [Publisher] = PublisherPermissions,
+        [Releaser] = [("retag", ["contents: read", "packages: write"])],
+        ["codeql.yml"] = [("codeql", ["contents: read", "security-events: write"])],
+        ["scorecard.yml"] = [("scorecard", ["contents: read", "security-events: write", "id-token: write"])],
     };
 
     /// <summary>
     /// What a workflow in <see cref="Writers"/> may write beyond its entry, one line each: permissions anywhere but the top (exactly
-    /// contents read) and its one job; that job's block not exactly its entry; a write or an identity token said anywhere else, comments
-    /// included. Any other workflow may write nothing at all (<see cref="HygieneProblems"/>).
+    /// contents read) and its listed jobs, in that order; a listed job's block not exactly its entry; a write or an identity token said
+    /// anywhere else, comments included, so id-token is said exactly as often as the entry has it (once at most). Any other workflow may
+    /// write nothing at all (<see cref="HygieneProblems"/>).
     /// </summary>
     internal static IReadOnlyList<string> WriterProblems(string name, string workflow)
     {
-        if (!Writers.TryGetValue(name, out var writer)) return [];
+        if (!Writers.TryGetValue(name, out var writers)) return [];
         var found = new List<string>();
         var lines = workflow.Replace("\r\n", "\n").Split('\n');
         var text = string.Join('\n', lines);
+        var names = writers.Select(w => w.Job).ToArray();
         if (!Regex.IsMatch(text, @"(?m)^permissions:\n  contents: read\n(?![ \t])")) found.Add("the top-level permissions are not exactly contents: read");
-        if (Regex.Matches(text, @"(?m)^\s*permissions:").Count != 2) found.Add("permissions are set somewhere other than the top and one job");
-        var at = Array.FindIndex(lines, l => Regex.IsMatch(l, @"^    permissions:\s*$"));
-        if (at < 0) found.Add($"the {writer.Job} job sets no permissions of its own");
-        else
+        if (Regex.Matches(text, @"(?m)^\s*permissions:").Count != 1 + writers.Length)
+            found.Add($"permissions are set somewhere other than the top and the jobs {string.Join(", ", names)}");
+        var blocks = lines.Select((l, i) => (l, i)).Where(x => Regex.IsMatch(x.l, @"^    permissions:\s*$")).Select(x => x.i).ToArray();
+        var jobs = blocks.Select(at => lines.Take(at).LastOrDefault(l => Regex.IsMatch(l, @"^  [\w-]+:\s*$"))?.Trim().TrimEnd(':') ?? "(none)").ToArray();
+        if (!jobs.SequenceEqual(names)) found.Add($"the jobs with permissions are {string.Join(", ", jobs)}, not {string.Join(", ", names)}");
+        foreach (var (job, permissions) in writers)
         {
-            var job = lines.Take(at).LastOrDefault(l => Regex.IsMatch(l, @"^  [\w-]+:\s*$"))?.Trim().TrimEnd(':');
-            if (job != writer.Job) found.Add($"the job with permissions is {job}, not {writer.Job}");
-            var block = lines.Skip(at + 1).TakeWhile(l => l.StartsWith("      ", StringComparison.Ordinal)).Select(l => l.Trim()).ToArray();
-            if (!block.SequenceEqual(writer.Permissions))
-                found.Add($"the {writer.Job} job's permissions are not exactly {string.Join(", ", writer.Permissions)}: they are {string.Join(", ", block)}");
+            var k = Array.IndexOf(jobs, job);
+            if (k < 0) { found.Add($"the {job} job sets no permissions of its own"); continue; }
+            var block = lines.Skip(blocks[k] + 1).TakeWhile(l => l.StartsWith("      ", StringComparison.Ordinal)).Select(l => l.Trim()).ToArray();
+            if (!block.SequenceEqual(permissions))
+                found.Add($"the {job} job's permissions are not exactly {string.Join(", ", permissions)}: they are {string.Join(", ", block)}");
         }
-        if (Regex.Matches(text, ": write").Count != writer.Permissions.Count(p => p.EndsWith(": write", StringComparison.Ordinal)))
-            found.Add("a write is said somewhere other than the job's permissions");
-        if (Regex.Matches(text, "id-token").Count != writer.Permissions.Count(p => p.StartsWith("id-token:", StringComparison.Ordinal)))
-            found.Add("id-token is said somewhere other than the job's permissions");
+        var all = writers.SelectMany(w => w.Permissions).ToArray();
+        if (Regex.Matches(text, ": write").Count != all.Count(p => p.EndsWith(": write", StringComparison.Ordinal)))
+            found.Add("a write is said somewhere other than the jobs' permissions");
+        if (Regex.Matches(text, "id-token").Count != all.Count(p => p.StartsWith("id-token:", StringComparison.Ordinal)))
+            found.Add("id-token is said somewhere other than the jobs' permissions");
         if (text.Contains("write-all", StringComparison.Ordinal)) found.Add("says write-all");
         return found;
     }
@@ -418,7 +435,7 @@ public class CoreWorkflowTests
     /// an identity token if its entry has one, and for the publisher the registry login's password (<see cref="PublisherMayHave"/>).</summary>
     private static bool MayHave(string name, string problem) =>
         Writers.TryGetValue(name, out var w)
-        && (problem == "says : write" || (problem == "says id-token" && w.Permissions.Contains("id-token: write")) || (name == Publisher && PublisherMayHave(problem)) || (name == Releaser && LoginPassword(problem)));
+        && (problem == "says : write" || (problem == "says id-token" && w.Any(j => j.Permissions.Contains("id-token: write"))) || (name == Publisher && PublisherMayHave(problem)) || (name == Releaser && LoginPassword(problem)));
 
     [Fact]   // mutations: attestations: write in codeql.yml; contents: write in scorecard.yml; id-token: write in codeql.yml
     public void Only_the_publisher_and_the_scanners_may_write_and_each_exactly_what_its_one_job_needs() =>
@@ -427,20 +444,23 @@ public class CoreWorkflowTests
     [Fact]
     public void The_writer_check_catches_each_wider_permission()
     {
-        foreach (var (name, (job, permissions)) in Writers)
+        foreach (var (name, jobs) in Writers)
         {
             var text = Workflows().Single(w => w.Name == name).Text.Replace("\r\n", "\n");
             Assert.Empty(WriterProblems(name, text));
             void Catches(string from, string to, string expect) => CatchesIn(t => WriterProblems(name, t), text, from, to, expect);
-            var last = "      " + permissions[^1] + "\n";
-            Catches(last, last + "      actions: write\n", "permissions are not exactly");
-            Catches(last, last + "      attestations: read\n", "permissions are not exactly");
+            foreach (var (job, permissions) in jobs)
+            {
+                var last = "      " + permissions[^1] + "\n";
+                Catches(last, last + "      actions: write\n", "permissions are not exactly");
+                Catches(last, last + "      attestations: read\n", "permissions are not exactly");
+                Catches($"\n  {job}:\n", "\n  renamed:\n", "the jobs with permissions are");
+            }
             Catches("      contents: read\n", "      contents: write\n", "permissions are not exactly");
             Catches("      contents: read\n", "", "permissions are not exactly");
             Catches("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  security-events: write\n", "the top-level permissions");
             Catches("permissions:\n  contents: read\n", "permissions: write-all\n", "write-all");
             Catches("jobs:\n", "jobs:\n  second:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n", "permissions are set somewhere other");
-            Catches($"\n  {job}:\n", "\n  renamed:\n", $"not {job}");
             // The first step: the checkout, or in the releaser (which has none) its first action.
             var first = text.Contains("      - uses: actions/checkout@", StringComparison.Ordinal) ? "actions/checkout@" : "docker/setup-buildx-action@";
             Catches($"      - uses: {first}", $"      - env:\n          X: \"id-token\"\n        uses: {first}", "id-token is said");
@@ -559,7 +579,7 @@ public class CoreWorkflowTests
     /// github.repository_owner (Packmoat, with a capital P).</summary>
     private const string CoreImage = "ghcr.io/packmoat/packmoat-core";
 
-    /// <summary>The job's one guard: only the public repository's main branch publishes, so a fork, or a run by hand from a branch, does nothing.</summary>
+    /// <summary>The build job's guard (the other two jobs need build): only the public repository's main branch publishes, so a fork, or a run by hand from a branch, does nothing.</summary>
     private const string PublishGuard = "if: github.repository == 'Packmoat/packmoat' && github.ref == 'refs/heads/main'";
 
     /// <summary>The identity the image is signed with, as the workflow writes it; GITHUB_REPOSITORY is Packmoat/packmoat when it runs.</summary>
@@ -570,13 +590,15 @@ public class CoreWorkflowTests
 
     /// <summary>
     /// What <see cref="Publisher"/> does beyond publishing the signed core image from main, one line each. It runs only on a push to main or
-    /// by hand, never on a pull request; one job, under the one guard <see cref="PublishGuard"/>; a read-only token at the top and only
-    /// contents read, packages write, id-token write and attestations write on the job; the built-in token only as the registry login's
-    /// password; one image name, <see cref="CoreImage"/>; nothing tagged by the build or pushed by tag, and nothing that lets a failed
-    /// command pass; each platform's SBOM attested to that platform's digest and the build provenance to the index digest, with
-    /// nothing more pushed to the registry; and the steps in order: push by digest, pull that image, smoke it, check PORT, sign, verify as
-    /// <see cref="SignerTemplate"/>, the SBOMs, the attestations, then tag. The attestations come before the tags, as the signature does,
-    /// so a tag never names an image without its SBOM and provenance; a failure there leaves the image untagged, as a failed signature does.
+    /// by hand, never on a pull request. Three jobs, in order (<see cref="PublisherPermissions"/>): build, under the one guard
+    /// <see cref="PublishGuard"/>, pushes by digest, smoke-tests and finds the platform digests; sbom needs build (so it is skipped with it),
+    /// has a read-only token, no login and no secret, and runs the pinned syft (.github/scripts/syft.sh) over each pushed platform image;
+    /// publish needs both, signs, verifies as <see cref="SignerTemplate"/>, downloads that run attempt's SBOMs into a fresh folder, checks
+    /// that each names the digest it will be attested to, attests each platform's SBOM to that platform's digest and the build provenance to
+    /// the index digest, then tags. The built-in token only as the registry login's password, in build and publish; one image name,
+    /// <see cref="CoreImage"/>; nothing tagged by the build or pushed by tag, nothing more pushed to the registry, and nothing that lets a
+    /// failed command pass. The attestations come before the tags, as the signature does, so a tag never names an image without its SBOMs
+    /// and provenance; a failure there leaves the image untagged, as a failed signature does.
     /// </summary>
     internal static IReadOnlyList<string> PublisherProblems(string workflow)
     {
@@ -589,49 +611,105 @@ public class CoreWorkflowTests
             "the triggers are not exactly a push to main and workflow_dispatch");
         Require(!text.Contains("pull_request", StringComparison.Ordinal), "the triggers name pull_request");
 
-        var jobs = text.IndexOf("\njobs:\n", StringComparison.Ordinal);
-        Require(jobs >= 0 && Regex.Matches(text[jobs..], @"(?m)^  [\w-]+:\s*$").Count == 1, "not exactly one job");
+        // The jobs, as text without comments, and each job's steps.
+        var jobs = JobTexts(code);
+        Require(jobs.Select(j => j.Name).SequenceEqual(PublisherPermissions.Select(p => p.Job)), "the jobs are not exactly build, sbom and publish, in that order");
+        string Job(string name) => jobs.FirstOrDefault(j => j.Name == name).Text ?? "";
+        var (build, sbom, publish) = (Job("build"), Job("sbom"), Job("publish"));
+        var steps = StepTexts(publish);
+
+        // The guard is on build; the other two need it, so they are skipped with it, and nothing (an if: always()) runs them anyway.
         Require(Regex.Matches(code, @"(?m)^\s*-?\s*if:").Count == 1, "not exactly one if: line (the guard)");
-        Require(Regex.IsMatch(text, "(?m)^    " + Regex.Escape(PublishGuard) + "$"), $"the job's guard is not exactly {PublishGuard}");
+        Require(Regex.IsMatch(build, "(?m)^    " + Regex.Escape(PublishGuard) + "$"), $"the build job's guard is not exactly {PublishGuard}");
+        Require(Regex.IsMatch(sbom, @"(?m)^    needs: build$"), "the sbom job does not need the guarded build job");
+        Require(Regex.IsMatch(publish, @"(?m)^    needs: \[build, sbom\]$"), "the publish job does not need both the guarded build job and the sbom job");
+        Require(Regex.Matches(code, @"(?m)^\s*-?\s*needs:").Count == 2, "needs: is said other than once in sbom and once in publish");
 
         Require(Regex.IsMatch(text, @"(?m)^permissions:\n  contents: read\n(?![ \t])"), "the top-level permissions are not exactly contents: read");
-        Require(Regex.IsMatch(text, @"(?m)^    permissions:\n      contents: read\n      packages: write\n      id-token: write\n      attestations: write\n(?!      )"),
-            "the job's permissions are not exactly contents read, packages write, id-token write and attestations write");
-        Require(Regex.Matches(text, @"(?m)^\s*permissions:").Count == 2, "permissions are set somewhere other than the top and the job");
-        Require(Regex.Matches(text, "packages: write").Count == 1 && Regex.Matches(text, "id-token").Count == 1 && Regex.Matches(text, "attestations").Count == 1,
-            "packages: write, id-token or attestations is said more than once");
+        foreach (var (job, permissions) in PublisherPermissions)
+            Require(Regex.IsMatch(Job(job), @"(?m)^    permissions:\n" + string.Concat(permissions.Select(p => "      " + Regex.Escape(p) + @"\n")) + "(?!      )"),
+                $"the {job} job's permissions are not exactly {string.Join(", ", permissions)}");
+        Require(Regex.Matches(text, @"(?m)^\s*permissions:").Count == 1 + PublisherPermissions.Length, "permissions are set somewhere other than the top and the three jobs");
+        Require(Regex.Matches(text, "packages: write").Count == 2 && Regex.Matches(text, "id-token").Count == 1 && Regex.Matches(text, "attestations").Count == 1,
+            "packages: write is said other than twice (build and publish), or id-token or attestations other than once (publish)");
+        Require(Regex.IsMatch(build, @"(?m)^    outputs:\n      digest: \$\{\{ steps\.build\.outputs\.digest \}\}\n      amd64: \$\{\{ steps\.platforms\.outputs\.amd64 \}\}\n      arm64: \$\{\{ steps\.platforms\.outputs\.arm64 \}\}\n    steps:\n")
+                && Regex.Matches(code, @"(?m)^ {0,4}outputs:").Count == 1,   // a job's outputs (build-push-action's outputs: input is deeper)
+            "the build job's outputs are not exactly the index digest and the two platform digests, from its steps");
 
-        // Two SBOMs (syft), one per platform, each attested to its platform's digest; one build provenance, attested to the index digest
-        // the tags name. The attestations are kept by GitHub, not pushed to the registry.
-        Require(Regex.Matches(code, @"uses: anchore/sbom-action@").Count == 2 && Regex.Matches(code, @"uses: actions/attest@").Count == 3,
-            "not exactly two SBOM steps and three attest steps");
+        // The SBOM job only reads: no login, no secret or token, no signing or attesting, and only the checkout (of syft.sh, without the
+        // token) and the upload.
+        Require(!SecretReference.IsMatch(sbom) && !Regex.IsMatch(sbom, @"login|password|cosign|attest|id-token|: write", RegexOptions.IgnoreCase),
+            "the sbom job logs in, holds a secret or token, signs, attests, or writes");
+        Require(Regex.Matches(sbom, @"(?m)^\s*-?\s*uses:\s*(\S+)@").Select(m => m.Groups[1].Value).SequenceEqual(["actions/checkout", "actions/upload-artifact"]),
+            "the sbom job uses actions other than the checkout and the upload");
+        Require(sbom.Contains("        with:\n          persist-credentials: false\n          sparse-checkout: .github/scripts/syft.sh\n          sparse-checkout-cone-mode: false\n", StringComparison.Ordinal),
+            "the sbom job's checkout keeps its credentials, or checks out more than syft.sh");
+        Require(sbom.Contains("        env:\n          AMD64: ${{ needs.build.outputs.amd64 }}\n          ARM64: ${{ needs.build.outputs.arm64 }}\n          SYFT_CHECK_FOR_APP_UPDATE: \"false\"\n        run: |\n", StringComparison.Ordinal)
+                && sbom.Contains("          out=\"${RUNNER_TEMP}/sboms\"\n          mkdir \"${out}\"\n", StringComparison.Ordinal)
+                && sbom.Contains(PlatformDigest, StringComparison.Ordinal)
+                && sbom.Contains("            .github/scripts/syft.sh scan \"registry:${IMAGE}@${d}\" --platform \"linux/${arch}\" \\\n"
+                                 + "              -o \"spdx-json=${out}/sbom-${arch}.spdx.json\" -o \"syft-json=${out}/sbom-${arch}.syft.json\"\n", StringComparison.Ordinal)
+                && Regex.Matches(code, @"syft\.sh").Count == 2,
+            "the SBOMs are not made by the pinned syft from each platform's digest in the registry, as SPDX JSON and syft JSON");
+        Require(!text.Contains("anchore/sbom-action", StringComparison.Ordinal), "anchore/sbom-action is named");
+        Require(!text.Contains("PACKMOAT_TOOL_CACHE", StringComparison.Ordinal), "a tool cache (PACKMOAT_TOOL_CACHE)");
+
+        // The SBOMs pass by this run attempt's artifact, by its exact name, kept a day, into a folder made just before.
+        var upload = StepTexts(sbom).Where(s => s.Contains("uses: actions/upload-artifact@", StringComparison.Ordinal)).ToArray();
+        var download = steps.Where(s => s.Contains("uses: actions/download-artifact@", StringComparison.Ordinal)).ToArray();
+        Require(upload.Length == 1 && download.Length == 1 && Regex.Matches(code, @"uses: actions/(upload|download)-artifact@").Count == 2,
+            "not exactly one upload, in the sbom job, and one download, in the publish job");
+        var uploadWith = upload.Length == 1 ? With(upload[0]) : "";
+        var downloadWith = download.Length == 1 ? With(download[0]) : "";
+        Require(uploadWith.StartsWith(ArtifactName, StringComparison.Ordinal) && downloadWith.StartsWith(ArtifactName, StringComparison.Ordinal),
+            "the upload and the download do not both name exactly core-image-sboms-${{ github.run_id }}-${{ github.run_attempt }}");
+        Require(uploadWith.Contains("          retention-days: 1\n", StringComparison.Ordinal), "the SBOM artifact is not kept for exactly a day (retention-days: 1)");
+        Require(uploadWith == ArtifactName + "          path: ${{ runner.temp }}/sboms/\n          retention-days: 1\n          if-no-files-found: error\n",
+            "the upload's inputs are not exactly name, path, retention-days: 1 and if-no-files-found: error");
+        Require(downloadWith == ArtifactName + "          path: " + SbomFolder + "\n",
+            "the download's inputs are not exactly name and path (no run-id, github-token, pattern or other source)");
+        var at = Array.IndexOf(steps, download.FirstOrDefault());
+        Require(at > 0 && Regex.IsMatch(steps[at - 1], @"^      - name: [^\n]*\n        run: mkdir ""\$\{RUNNER_TEMP\}/core-image-sboms""\n\s*$"),
+            "the download does not go into a fresh folder under runner.temp (made by mkdir, without -p, in the step just before)");
+
+        // The digest check: after the download, before the first attest; each SBOM about the platform digest it is attested to.
+        var check = Array.FindIndex(steps, s => s.StartsWith("      - name: Check each SBOM names the platform digest it is attested to\n", StringComparison.Ordinal));
+        var attests = steps.Select((s, i) => (s, i)).Where(x => x.s.Contains("uses: actions/attest@", StringComparison.Ordinal)).Select(x => x.i).ToArray();
+        Require(check >= 0 && at >= 0 && check > at && attests.Length > 0 && attests.All(i => i > check),
+            "the digest check is not after the download and before the first attest");
+        var checkStep = check >= 0 ? steps[check] : "";
+        Require(DigestCheck.All(c => checkStep.Contains(c, StringComparison.Ordinal)) && Regex.Matches(checkStep, @"\bjq -er\b").Count == 3,
+            "the digest check does not compare both SBOMs of each platform (syft JSON's manifestDigest, SPDX's described package's SHA256) and the signed index with that platform's digest");
+        Require(!Regex.IsMatch(checkStep, @"\bjq\b(?! -er\b)") && !checkStep.Contains("// ", StringComparison.Ordinal),
+            "the digest check reads a field without jq -e or with a fallback (//), so a missing field could pass");
+
+        // Two SBOMs, one per platform, each the downloaded file attested to its platform's digest; one build provenance, attested to the
+        // index digest the tags name. The attestations are kept by GitHub, not pushed to the registry.
+        Require(Regex.Matches(code, @"uses: actions/attest@").Count == 3 && attests.Length == 3, "not exactly three attest steps, in the publish job");
         Require(Regex.Matches(code, @"(?m)^\s+subject-name: \$\{\{ env\.IMAGE \}\}$").Count == 3 && Regex.Matches(code, @"subject-(name|path|checksums):").Count == 3,
             "an attestation names a subject other than IMAGE by digest");
         foreach (var arch in new[] { "amd64", "arm64" })
-        {
-            Require(code.Contains($"          image: registry:${{{{ env.IMAGE }}}}@${{{{ steps.platforms.outputs.{arch} }}}}\n", StringComparison.Ordinal)
-                    && code.Contains($"          SYFT_PLATFORM: linux/{arch}\n", StringComparison.Ordinal)
-                    && code.Contains($"          output-file: ${{{{ runner.temp }}}}/sbom-{arch}.spdx.json\n", StringComparison.Ordinal),
-                $"the linux/{arch} SBOM is not made from that platform's image in the registry");
-            Require(code.Contains($"          subject-digest: ${{{{ steps.platforms.outputs.{arch} }}}}\n          sbom-path: ${{{{ runner.temp }}}}/sbom-{arch}.spdx.json\n", StringComparison.Ordinal),
-                $"the linux/{arch} SBOM is not attested to that platform's digest");
-        }
+            Require(publish.Contains($"          subject-digest: ${{{{ needs.build.outputs.{arch} }}}}\n          sbom-path: {SbomFolder}/sbom-{arch}.spdx.json\n", StringComparison.Ordinal),
+                $"the linux/{arch} SBOM attested is not the downloaded one, or not to that platform's digest");
         Require(Regex.Matches(code, @"subject-digest:").Count == 3 && Regex.Matches(code, @"sbom-path:").Count == 2
-                && Regex.IsMatch(code, @"\n          subject-digest: \$\{\{ steps\.build\.outputs\.digest \}\}\n\s*- name: Tag"),
+                && Regex.IsMatch(publish, @"\n          subject-digest: \$\{\{ needs\.build\.outputs\.digest \}\}\n\s*- name: Tag"),
             "the build provenance is not attested to the index digest, as the last step before the tags");
         Require(!Regex.IsMatch(code, @"push-to-registry|predicate"), "an attestation is pushed to the registry, or is not the SBOM or the build provenance");
 
         var lines = text.Split('\n');
         var secretLines = lines.Select((l, i) => (l, i)).Where(x => SecretReference.IsMatch(x.l)).ToArray();
-        Require(secretLines.Length == 1 && secretLines[0].l == "          password: ${{ secrets.GITHUB_TOKEN }}"
-                && lines.Take(secretLines[0].i).Last(l => Regex.IsMatch(l, @"^\s*-?\s*uses:")).Contains("uses: docker/login-action@", StringComparison.Ordinal),
-            "a secret or token other than secrets.GITHUB_TOKEN once, as the docker/login-action password");
+        Require(secretLines.Length == 2 && secretLines.All(s => s.l == "          password: ${{ secrets.GITHUB_TOKEN }}"
+                    && lines.Take(s.i).Last(l => Regex.IsMatch(l, @"^\s*-?\s*uses:")).Contains("uses: docker/login-action@", StringComparison.Ordinal))
+                && Regex.Matches(build, @"uses: docker/login-action@").Count == 1 && Regex.Matches(publish, @"uses: docker/login-action@").Count == 1,
+            "a secret or token other than secrets.GITHUB_TOKEN as the docker/login-action password, once in build and once in publish");
 
-        Require(text.Contains($"    env:\n      IMAGE: {CoreImage}\n", StringComparison.Ordinal), $"the job's IMAGE is not {CoreImage}");
+        Require(text.Contains($"\nenv:\n  IMAGE: {CoreImage}\n\njobs:\n", StringComparison.Ordinal), $"the workflow's IMAGE is not {CoreImage}");
         Require(Regex.Matches(code, @"ghcr\.io/").Count == 1, "an image name other than IMAGE's (ghcr.io/ more than once)");
-        Require(Regex.Matches(code, @"(?m)^\s*-?\s*IMAGE\s*:").Count == 1, "IMAGE is set more than once (a step's env: can override the job's)");
-        Require(text.Contains("        with:\n          persist-credentials: false\n", StringComparison.Ordinal)
-                && Regex.Matches(code, @"uses: actions/checkout@").Count == 1, "the checkout keeps its credentials (persist-credentials: false is missing)");
+        Require(Regex.Matches(code, @"(?m)^\s*-?\s*IMAGE\s*:").Count == 1, "IMAGE is set more than once (a job's or a step's env: can override the workflow's)");
+        Require(Regex.Matches(build, @"        with:\n          persist-credentials: false\n").Count == 1 && Regex.Matches(build, @"uses: actions/checkout@").Count == 1
+                && Regex.Matches(code, @"uses: actions/checkout@").Count == 2 && Regex.Matches(code, @"persist-credentials: false").Count == 2
+                && Regex.Matches(code, @"persist-credentials").Count == 2,
+            "a checkout keeps its credentials (persist-credentials: false is missing), or one is not in build or sbom");
 
         // The image reaches the registry only by build-push-action's digest push and the one imagetools create after the signature.
         Require(!Regex.IsMatch(code, @"\bdocker\s+(image\s+)?push\b"), "docker push");
@@ -654,21 +732,77 @@ public class CoreWorkflowTests
                 && !Regex.IsMatch(code, @"--certificate-(identity|oidc-issuer)-regexp"), "the verify's identity or issuer is given twice, or as a pattern (-regexp)");
         Require(code.Contains("if [[ \"${got}\" != \"${DIGEST}\" ]]; then", StringComparison.Ordinal), "the tags are not checked against the signed digest");
 
-        string[] order = ["id: build", "docker pull \"${IMAGE}@${amd64}\"", "image-smoke.sh packmoat-core:smoke", "port-smoke.sh packmoat-core:smoke",
-                          "cosign sign", "cosign verify", "id: platforms", "uses: anchore/sbom-action@", "uses: actions/attest@", "imagetools create"];
-        var at = order.Select(s => code.IndexOf(s, StringComparison.Ordinal)).ToArray();
-        Require(at.All(i => i >= 0) && at.Zip(at.Skip(1)).All(p => p.First < p.Second),
-            "the steps are not in order: push by digest, pull that image, smoke, PORT smoke, sign, verify, SBOMs, attestations, then tag");
-        // Every SBOM and attest step, not only the first, is between the signature's check and the tags.
-        var verify = code.IndexOf("cosign verify", StringComparison.Ordinal);
-        var tag = code.IndexOf("imagetools create", StringComparison.Ordinal);
-        Require(Regex.Matches(code, @"uses: (anchore/sbom-action|actions/attest)@").All(m => m.Index > verify && m.Index < tag),
-            "an SBOM or attest step is not between the signature's check and the tags");
+        string[] buildOrder = ["id: build", "docker pull \"${IMAGE}@${amd64}\"", "image-smoke.sh packmoat-core:smoke", "port-smoke.sh packmoat-core:smoke", "id: platforms"];
+        string[] publishOrder = ["cosign sign", "cosign verify", "uses: actions/download-artifact@", "- name: Check each SBOM names", "uses: actions/attest@", "imagetools create"];
+        static bool InOrder(string job, string[] order)
+        {
+            var positions = order.Select(s => job.IndexOf(s, StringComparison.Ordinal)).ToArray();
+            return positions.All(i => i >= 0) && positions.Zip(positions.Skip(1)).All(p => p.First < p.Second);
+        }
+        Require(InOrder(build, buildOrder), "the build job's steps are not in order: push by digest, pull that image, smoke, PORT smoke, find the platform digests");
+        Require(InOrder(publish, publishOrder), "the publish job's steps are not in order: sign, verify, download the SBOMs, check their digests, attest, then tag");
+        // Every attest step, not only the first, is between the signature's check and the tags.
+        var verify = publish.IndexOf("cosign verify", StringComparison.Ordinal);
+        var tag = publish.IndexOf("imagetools create", StringComparison.Ordinal);
+        Require(Regex.Matches(publish, @"uses: actions/attest@").All(m => m.Index > verify && m.Index < tag),
+            "an attest step is not between the signature's check and the tags");
         return found;
     }
 
+    /// <summary>The artifact that carries the SBOMs from sbom to publish: this run attempt's only, by its exact name.</summary>
+    private const string ArtifactName = "          name: core-image-sboms-${{ github.run_id }}-${{ github.run_attempt }}\n";
+
+    /// <summary>The fresh folder the publish job downloads the SBOMs into, and attests them from.</summary>
+    private const string SbomFolder = "${{ runner.temp }}/core-image-sboms";
+
+    /// <summary>How the SBOM job and the digest check pick each platform's digest from the build job's outputs.</summary>
+    private const string PlatformDigest = "            if [[ \"${arch}\" == amd64 ]]; then d=\"${AMD64}\"; else d=\"${ARM64}\"; fi\n";
+
+    /// <summary>
+    /// The digest check's parts, each of which must be in it: its inputs from the build job (by env:, never in the script), exactly the four
+    /// files, and for each platform the signed index's digest, syft JSON's <c>.source.metadata.manifestDigest</c> (syft's ImageMetadata) and
+    /// the SHA256 checksum of the package the SPDX document DESCRIBES (syft's toRootPackage; SPDX 2.3 JSON field names), each compared with
+    /// that platform's digest, a mismatch failing the step.
+    /// </summary>
+    private static readonly string[] DigestCheck =
+    [
+        "        env:\n          DIGEST: ${{ needs.build.outputs.digest }}\n          AMD64: ${{ needs.build.outputs.amd64 }}\n          ARM64: ${{ needs.build.outputs.arm64 }}\n        run: |\n",
+        "          dir=\"${RUNNER_TEMP}/core-image-sboms\"\n",
+        "want=\"$(printf '%s\\n' sbom-amd64.spdx.json sbom-amd64.syft.json sbom-arm64.spdx.json sbom-arm64.syft.json)\"",
+        "if [[ \"${files}\" != \"${want}\" ]]; then",
+        PlatformDigest,
+        "select(.platform.os == \"linux\" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error(",
+        "if [[ \"${signed}\" != \"${d}\" ]]; then",
+        "'if .source.type == \"image\" and .source.metadata.architecture == $arch then .source.metadata.manifestDigest else error(",
+        "\"${dir}/sbom-${arch}.syft.json\")\"",
+        "if [[ \"${syft}\" != \"${d}\" ]]; then",
+        "[.relationships[] | select(.spdxElementId == \"SPDXRef-DOCUMENT\" and .relationshipType == \"DESCRIBES\") | .relatedSpdxElement] as $root",
+        "| if ($root | length) != 1 then error(",
+        "| [.packages[] | select(.SPDXID == $root[0])] | if length != 1 then error(",
+        "| [.checksums[] | select(.algorithm == \"SHA256\") | .checksumValue] | if length == 1 then \"sha256:\" + .[0] else error(",
+        "\"${dir}/sbom-${arch}.spdx.json\")\"",
+        "if [[ \"${spdx}\" != \"${d}\" ]]; then",
+    ];
+
+    /// <summary>A workflow's jobs, in order: each job's id and its text, from its line to the next job's (block style, two-space indent).</summary>
+    private static IReadOnlyList<(string Name, string Text)> JobTexts(string text)
+    {
+        var start = text.IndexOf("\njobs:\n", StringComparison.Ordinal);
+        if (start < 0) return [];
+        var body = text[(start + "\njobs:\n".Length)..];
+        var heads = Regex.Matches(body, @"(?m)^  ([\w-]+):[ \t]*$");
+        return heads.Select((m, i) => (m.Groups[1].Value, body[m.Index..(i + 1 < heads.Count ? heads[i + 1].Index : body.Length)])).ToArray();
+    }
+
+    /// <summary>A job's steps, each from its <c>      - </c> line to the next.</summary>
+    private static string[] StepTexts(string job) => Regex.Split(job, @"(?m)^(?=      - )").Skip(1).ToArray();
+
+    /// <summary>A step's <c>with:</c> lines, as text (empty if it has none).</summary>
+    private static string With(string step) => Regex.Match(step, @"(?m)^        with:\n((?:          [^\n]*\n)*)").Groups[1].Value;
+
     [Fact]   // mutations: IMAGE ghcr.io/${{ github.repository_owner }}/packmoat-core; pull_request: added; the guard widened or dropped; tag before sign;
-             // cosign verify ... || true (each is a case in the self-test below, applied to the real core-image.yml)
+             // cosign verify ... || true; a login in the sbom job; the digest check after an attest (each is a case in the self-test below,
+             // applied to the real core-image.yml)
     public void The_core_image_is_published_only_from_main_signed_and_then_tagged() =>
         Assert.Empty(PublisherProblems(Workflows().Single(w => w.Name == Publisher).Text));
 
@@ -679,30 +813,100 @@ public class CoreWorkflowTests
         Assert.Empty(PublisherProblems(text));
         void Catches(string from, string to, string expect) => CatchesIn(PublisherProblems, text, from, to, expect);
 
-        Catches($"IMAGE: {CoreImage}\n", "IMAGE: ghcr.io/${{ github.repository_owner }}/packmoat-core\n", "the job's IMAGE is not");
+        Catches($"IMAGE: {CoreImage}\n", "IMAGE: ghcr.io/${{ github.repository_owner }}/packmoat-core\n", "the workflow's IMAGE is not");
         Catches("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", "the triggers");
         Catches("    branches: [main]\n", "    branches: [main]\n    paths: ['dotnet/**']\n", "the triggers are not exactly");
-        Catches(PublishGuard, PublishGuard + " || github.event_name == 'workflow_dispatch'", "the job's guard");
-        Catches(PublishGuard, "if: github.ref == 'refs/heads/main'", "the job's guard");
+        Catches(PublishGuard, PublishGuard + " || github.event_name == 'workflow_dispatch'", "the build job's guard");
+        Catches(PublishGuard, "if: github.ref == 'refs/heads/main'", "the build job's guard");
         Catches("    " + PublishGuard + "\n", "", "not exactly one if: line");
         Catches("      - name: Summary\n", "      - if: always()\n        name: Summary\n", "not exactly one if: line");
+        // The guard: each other job needs build, and publish needs sbom; none runs on its own.
+        Catches("    needs: build\n", "", "the sbom job does not need");
+        Catches("    needs: [build, sbom]\n", "    needs: build\n", "the publish job does not need both");
+        Catches("    needs: [build, sbom]\n", "    needs: sbom\n", "the publish job does not need both");
+        Catches("    needs: [build, sbom]\n", "", "the publish job does not need both");
+        Catches("    needs: build\n", "    needs: build\n    if: always()\n", "not exactly one if: line");
+        Catches("\n  sbom:\n", "\n  sboms:\n", "the jobs are not exactly build, sbom and publish");
+        Catches("jobs:\n", "jobs:\n  second:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hi\n", "the jobs are not exactly");
+        // Each job's permissions, exactly; the sbom job's exactly contents: read.
         Catches("permissions:\n  contents: read\n", "permissions:\n  contents: write\n", "the top-level permissions");
-        Catches("      id-token: write\n", "      id-token: write\n      actions: write\n", "the job's permissions");
+        Catches("      id-token: write\n", "      id-token: write\n      actions: write\n", "the publish job's permissions");
+        Catches("      attestations: write\n", "", "the publish job's permissions");
+        Catches("    permissions:\n      contents: read\n      packages: write\n    outputs:", "    permissions:\n      contents: read\n      packages: write\n      id-token: write\n    outputs:",
+            "the build job's permissions");
+        const string SbomPermissions = "    permissions:\n      contents: read\n    steps:\n";
+        Catches(SbomPermissions, "    permissions:\n      contents: read\n      packages: read\n    steps:\n", "the sbom job's permissions");
+        Catches(SbomPermissions, "    permissions:\n      contents: read\n      id-token: write\n    steps:\n", "the sbom job's permissions");
+        Catches(SbomPermissions, "    permissions: read-all\n    steps:\n", "the sbom job's permissions");
+        Catches(SbomPermissions, "    steps:\n", "the sbom job's permissions");
+        // The sbom job: no login, no secret, no token, only its two actions, and the pinned syft by digest.
+        const string Upload = "      - name: Hand the SBOMs to the publish job";
+        Catches(Upload, "      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0\n        with:\n          registry: ghcr.io\n" + Upload, "the sbom job logs in");
+        Catches(Upload, "      - env:\n          T: ${{ secrets.GITHUB_TOKEN }}\n        run: echo hi\n" + Upload, "the sbom job logs in, holds a secret or token");
+        Catches(Upload, "      - env:\n          T: ${{ github.token }}\n        run: echo hi\n" + Upload, "the sbom job logs in, holds a secret or token");
+        Catches(Upload, "      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n" + Upload, "the sbom job uses actions other than");
+        Catches("          sparse-checkout: .github/scripts/syft.sh\n", "", "checks out more than syft.sh");
+        Catches("          sparse-checkout: .github/scripts/syft.sh\n          sparse-checkout-cone-mode: false\n", "          sparse-checkout: .github/scripts/syft.sh\n          sparse-checkout-cone-mode: false\n          persist-credentials: true\n",
+            "a checkout keeps its credentials");
+        Catches(" --platform \"linux/${arch}\" \\\n", " \\\n", "the SBOMs are not made by the pinned syft");
+        Catches(".github/scripts/syft.sh scan \"registry:${IMAGE}@${d}\"", "syft scan \"registry:${IMAGE}:main\"", "the SBOMs are not made by the pinned syft");
+        Catches("          AMD64: ${{ needs.build.outputs.amd64 }}\n          ARM64: ${{ needs.build.outputs.arm64 }}\n          SYFT", "          AMD64: ${{ needs.build.outputs.arm64 }}\n          ARM64: ${{ needs.build.outputs.amd64 }}\n          SYFT",
+            "the SBOMs are not made by the pinned syft");
+        Catches("        uses: actions/upload-artifact@", "        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3\n      - uses: actions/upload-artifact@", "anchore/sbom-action is named");
+        Catches("name: core-image\n", "name: core-image\n# anchore/sbom-action\n", "anchore/sbom-action is named");
+        Catches("          SYFT_CHECK_FOR_APP_UPDATE: \"false\"\n", "          SYFT_CHECK_FOR_APP_UPDATE: \"false\"\n          PACKMOAT_TOOL_CACHE: /tmp/x\n", "the SBOMs are not made");
+        // The artifact: one name, exact, on both ends; kept a day; nothing found is an error; the download only by name into a fresh folder.
+        const string Name = "          name: core-image-sboms-${{ github.run_id }}-${{ github.run_attempt }}\n          path: ${{ runner.temp }}/sboms/\n";
+        Catches(Name, "          name: core-image-sboms-${{ github.run_id }}\n          path: ${{ runner.temp }}/sboms/\n", "do not both name exactly");
+        Catches("          name: core-image-sboms-${{ github.run_id }}-${{ github.run_attempt }}\n          path: ${{ runner.temp }}/core-image-sboms\n",
+            "          name: core-image-sboms\n          path: ${{ runner.temp }}/core-image-sboms\n", "do not both name exactly");
+        Catches("          retention-days: 1\n", "          retention-days: 7\n", "kept for exactly a day");
+        Catches("          retention-days: 1\n", "", "kept for exactly a day");
+        Catches("          if-no-files-found: error\n", "          if-no-files-found: warn\n", "the upload's inputs are not exactly");
+        Catches("          if-no-files-found: error\n", "          if-no-files-found: error\n          overwrite: true\n", "the upload's inputs are not exactly");
+        const string Into = "          path: ${{ runner.temp }}/core-image-sboms\n";
+        Catches(Into, Into + "          run-id: 1\n", "the download's inputs are not exactly");
+        Catches(Into, Into + "          github-token: ${{ github.actor }}\n", "the download's inputs are not exactly");
+        Catches(Into, Into + "          pattern: '*'\n", "the download's inputs are not exactly");
+        Catches(Into, Into + "          repository: other/repo\n", "the download's inputs are not exactly");
+        Catches(Into, "          path: ${{ runner.temp }}\n", "the download's inputs are not exactly");
+        const string Mkdir = "        run: mkdir \"${RUNNER_TEMP}/core-image-sboms\"\n";
+        Catches(Mkdir, "        run: mkdir -p \"${RUNNER_TEMP}/core-image-sboms\"\n", "a fresh folder");
+        Catches(Mkdir, "        run: echo hi\n", "a fresh folder");
+        Catches("        uses: actions/download-artifact@", "        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2\n      - uses: actions/download-artifact@", "not exactly one upload");
+        // The SBOMs attested are the downloaded ones, each to its own platform's digest.
+        Catches("          sbom-path: ${{ runner.temp }}/core-image-sboms/sbom-amd64.spdx.json\n", "          sbom-path: ${{ runner.temp }}/sbom-amd64.spdx.json\n",
+            "the linux/amd64 SBOM attested is not the downloaded one");
+        Catches("          sbom-path: ${{ runner.temp }}/core-image-sboms/sbom-amd64.spdx.json\n", "          sbom-path: ${{ runner.temp }}/core-image-sboms/sbom-arm64.spdx.json\n",
+            "the linux/amd64 SBOM attested is not the downloaded one");
+        Catches("          subject-digest: ${{ needs.build.outputs.arm64 }}\n", "          subject-digest: ${{ needs.build.outputs.amd64 }}\n", "the linux/arm64 SBOM attested");
+        // The digest check: there, complete, failing closed, between the download and the first attest.
+        var checkStep = Regex.Match(text, @"      - name: Check each SBOM names the platform digest it is attested to\n(?:        [^\n]*\n)+").Value;
+        Assert.NotEmpty(checkStep);
+        Catches(checkStep, "", "the digest check is not after the download");
+        const string Provenance = "      - name: Attest the build provenance";
+        Assert.Contains(PublisherProblems(text.Replace(checkStep, "").Replace(Provenance, checkStep + Provenance)), p => p.StartsWith("the digest check is not after", StringComparison.Ordinal));
+        Catches(".source.metadata.manifestDigest", ".source.metadata.imageID", "the digest check does not compare");
+        Catches("select(.algorithm == \"SHA256\") | .checksumValue]", "select(.algorithm == \"SHA1\") | .checksumValue]", "the digest check does not compare");
+        Catches("            if [[ \"${syft}\" != \"${d}\" ]]; then echo", "            if [[ \"${syft}\" == \"${d}\" ]]; then echo", "the digest check does not compare");
+        Catches("          ARM64: ${{ needs.build.outputs.arm64 }}\n        run: |\n          dir=", "          ARM64: ${{ needs.build.outputs.amd64 }}\n        run: |\n          dir=", "the digest check does not compare");
+        Catches("            syft=\"$(jq -er ", "            syft=\"$(jq -r ", "the digest check");
+        Catches(".source.metadata.manifestDigest else", ".source.metadata.manifestDigest // \"\" else", "a fallback (//)");
+        Catches("if [[ \"${files}\" != \"${want}\" ]]; then", "if false; then", "the digest check does not compare");
+        // Sign, verify, attest, then tag; the image's name, signature and pushes as before.
+        Catches("      - uses: sigstore/cosign-installer@", "      - run: docker buildx imagetools create --tag \"${IMAGE}:main\" \"${IMAGE}@${DIGEST}\"\n      - uses: sigstore/cosign-installer@",
+            "the publish job's steps are not in order");
+        Catches("> /dev/null\n", "> /dev/null || true\n", "a failed command can pass");
+        Catches("    timeout-minutes: 20\n", "    timeout-minutes: 20\n    continue-on-error: true\n", "continue-on-error");
+        Catches("core-image.yml@refs/heads/main\" \\\n", "cd.yml@refs/heads/main\" \\\n", "the verify does not demand");
         Catches("      - name: Summary\n", "      - name: Summary\n        env:\n          X: ${{ secrets.NPM_TOKEN }}\n", "a secret or token");
         Catches("      - name: Summary\n", "      - name: Summary\n        env:\n          X: ${{ github.token }}\n", "a secret or token");
         Catches("          provenance: false\n", "          provenance: false\n          tags: x\n", "the build tags the image");
         Catches("          provenance: false\n", "          provenance: false\n          push: true\n", "pushes by tag");
         Catches("push-by-digest=true", "push-by-digest=false", "push by digest");
-        Catches("> /dev/null\n", "> /dev/null || true\n", "a failed command can pass");
-        Catches("    timeout-minutes: 45\n", "    timeout-minutes: 45\n    continue-on-error: true\n", "continue-on-error");
-        Catches("      - uses: sigstore/cosign-installer@", "      - run: docker buildx imagetools create --tag \"${IMAGE}:main\" \"${IMAGE}@${DIGEST}\"\n      - uses: sigstore/cosign-installer@",
-            "the steps are not in order");
-        Catches("core-image.yml@refs/heads/main\" \\\n", "cd.yml@refs/heads/main\" \\\n", "the verify does not demand");
-        Catches("jobs:\n", "jobs:\n  second:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hi\n", "not exactly one job");
-        // The image name overridden in a step, a second signature or push, the issuer as a pattern, credentials kept.
         const string Sign = "          cosign sign --yes --recursive \"${IMAGE}@${DIGEST}\"\n";
-        Catches("        env:\n          DIGEST: ${{ steps.build.outputs.digest }}\n        run: |\n          cosign sign",
-            "        env:\n          IMAGE: docker.io/evil/core\n          DIGEST: ${{ steps.build.outputs.digest }}\n        run: |\n          cosign sign", "IMAGE is set more than once");
+        Catches("        env:\n          DIGEST: ${{ needs.build.outputs.digest }}\n        run: |\n          cosign sign",
+            "        env:\n          IMAGE: docker.io/evil/core\n          DIGEST: ${{ needs.build.outputs.digest }}\n        run: |\n          cosign sign", "IMAGE is set more than once");
         Catches(Sign, Sign + "          cosign sign --yes \"${IMAGE}:latest\"\n", "a cosign sign other than");
         Catches(Sign, Sign + "          cosign sign-blob --yes x\n", "a cosign sign other than");
         Catches("--certificate-oidc-issuer \"https://token.actions.githubusercontent.com\"", "--certificate-oidc-issuer-regexp \".*\"", "the verify does not demand the issuer");
@@ -715,26 +919,44 @@ public class CoreWorkflowTests
         Catches(Pull, Pull + "          crane copy \"${IMAGE}@${amd64}\" \"${IMAGE}:main\"\n", "another registry tool");
         Catches(Pull, Pull + "          oras copy x y\n", "another registry tool");
         Catches(Pull, Pull + "          docker buildx imagetools create --tag \"${IMAGE}:early\" \"${IMAGE}@${DIGEST}\"\n", "imagetools create more than once");
-        Catches("          persist-credentials: false\n", "", "the checkout keeps its credentials");
-        // The SBOMs and the provenance, each to the right digest, kept by GitHub, between the signature's check and the tags.
-        Catches("      attestations: write\n", "", "the job's permissions");
-        Catches("          sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json\n", "          sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json\n          push-to-registry: true\n",
+        Catches("          persist-credentials: false\n          sparse", "          sparse", "a checkout keeps its credentials");
+        Catches("        with:\n          persist-credentials: false\n      # arm64", "      # arm64", "a checkout keeps its credentials");
+        // The provenance to the index digest, kept by GitHub, between the signature's check and the tags.
+        Catches("          sbom-path: ${{ runner.temp }}/core-image-sboms/sbom-arm64.spdx.json\n", "          sbom-path: ${{ runner.temp }}/core-image-sboms/sbom-arm64.spdx.json\n          push-to-registry: true\n",
             "pushed to the registry");
-        Catches("          sbom-path: ${{ runner.temp }}/sbom-amd64.spdx.json\n", "          sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json\n", "the linux/amd64 SBOM is not attested");
-        Catches("          SYFT_PLATFORM: linux/arm64\n", "          SYFT_PLATFORM: linux/amd64\n", "the linux/arm64 SBOM is not made");
-        Catches("          image: registry:${{ env.IMAGE }}@${{ steps.platforms.outputs.amd64 }}\n", "          image: ${{ env.IMAGE }}:main\n", "the linux/amd64 SBOM is not made");
-        Catches("          subject-digest: ${{ steps.build.outputs.digest }}\n", "          subject-digest: ${{ steps.platforms.outputs.amd64 }}\n", "the build provenance is not attested");
-        Catches("          subject-name: ${{ env.IMAGE }}\n          subject-digest: ${{ steps.build.outputs.digest }}\n",
-            "          subject-name: ghcr.io/evil/core\n          subject-digest: ${{ steps.build.outputs.digest }}\n", "an attestation names a subject");
+        Catches("          subject-digest: ${{ needs.build.outputs.digest }}\n      # Only", "          subject-digest: ${{ needs.build.outputs.amd64 }}\n      # Only", "the build provenance is not attested");
+        Catches("          subject-name: ${{ env.IMAGE }}\n          subject-digest: ${{ needs.build.outputs.digest }}\n",
+            "          subject-name: ghcr.io/evil/core\n          subject-digest: ${{ needs.build.outputs.digest }}\n", "an attestation names a subject");
         const string Summary = "      - name: Summary\n";
         Catches(Summary, "      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2\n        with:\n          subject-path: x\n" + Summary,
             "three attest steps");
         // An attestation moved after the tags: the provenance step, cut and put back after the tag step.
         var provenance = Regex.Match(text, @"      - name: Attest the build provenance[^\n]*\n(?:        [^\n]*\n)+").Value;
         Assert.NotEmpty(provenance);
-        Catches(provenance, "", "not exactly two SBOM steps and three attest steps");
+        Catches(provenance, "", "not exactly three attest steps");
         Assert.Contains(PublisherProblems(text.Replace(provenance, "").Replace(Summary, provenance + Summary)),
-            p => p.StartsWith("an SBOM or attest step is not between", StringComparison.Ordinal));
+            p => p.StartsWith("an attest step is not between", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The SBOM tool: a pinned syft release, its sha256 checked (from the release's checksums file) before it runs, like actionlint's
+    /// (<see cref="The_workflow_linter_runs_a_pinned_checked_release_and_retries_its_download"/>).
+    /// </summary>
+    [Fact]   // mutations: --retry 3; --retry-all-errors removed; || true after the hash check; the check indented inside an if;
+             // the cache written before the check; the check skipped on a cache hit; the tool run from the cache; another release URL
+    public void The_sbom_tool_runs_a_pinned_checked_syft_release_and_retries_its_download()
+    {
+        var script = File.ReadAllText(Path.Combine(CoreRoot(), ".github", "scripts", "syft.sh")).Replace("\r\n", "\n");
+        Assert.Matches(@"(?m)^version=\d+\.\d+\.\d+$", script);
+        Assert.Matches(@"(?m)^sha256=[0-9a-f]{64}$", script);
+        Assert.Matches(@"(?m)^set -euo pipefail$", script);
+        AssertCurlsUnderStrictMode(script, 1);
+        Assert.Matches(@"(?m)^\s*curl -fsSL " + RetryFlags + @" -o ""\$dir/syft\.tar\.gz"" \\$", script);
+        Assert.Matches(@"(?m)^\s*""https://github\.com/anchore/syft/releases/download/v\$\{version\}/syft_\$\{version\}_linux_amd64\.tar\.gz""$", script);
+        AssertToolCacheOnlyAfterTheCheck(script, "syft");
+        Assert.Matches(@"(?m)^echo ""\$\{sha256\}  \$dir/syft\.tar\.gz"" \| sha256sum --check --strict -$", script);
+        Assert.Matches(@"(?m)^""\$dir/syft"" ""\$@""$", script);
+        AssertNothingSwallowsTheExit(script, "\"$dir/syft\" \"$@\"");
     }
 
     /// <summary>The job's one guard in <see cref="Releaser"/>: only a version tag of the public repository names a release.</summary>

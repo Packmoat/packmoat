@@ -146,7 +146,7 @@ public sealed class SqliteDatabase : IRelationalDatabase, ISchemaMigrator
 
     /// <summary>
     /// The runner. Each migration is a list of statements, and each statement runs as its own command inside the migration's one
-    /// transaction, so an error from any statement is thrown and rolls the whole migration back (Microsoft.Data.Sqlite does not report an
+    /// transaction, so an error from any statement is thrown and rolls the whole migration back (Microsoft.Data.Sqlite up to 10.0.15 did not report an
     /// error from a statement that follows an ADD COLUMN with a CHECK in the same command text). Public for the tests of a
     /// module's track: <paramref name="core"/> as the core's track, then <paramref name="modules"/>, with the core only up to
     /// <paramref name="coreUpToVersion"/>.

@@ -165,7 +165,6 @@ public class PostgresConnectionStringTests
     [InlineData("include error detail=TRUE", "Include Error Detail")]
     [InlineData("Include Failed Batched Command=true", "Include Failed Batched Command")]
     [InlineData("No Reset On Close=true", "No Reset On Close")]
-    [InlineData("Multiplexing=true", "Multiplexing")]   // A session lock needs a session of its own
     public void The_options_that_leak_a_password_or_a_value_are_refused(string option, string named)
     {
         var sentinel = Sentinel();
@@ -175,12 +174,26 @@ public class PostgresConnectionStringTests
         AssertRedacted(e, sentinel, whole);
     }
 
+    // Npgsql 11 removed Multiplexing, so it is refused by name whatever its value. mutation: drop the refusal (the generic
+    // "not a valid PostgreSQL connection string" then answers, without the name)
+    [Theory]
+    [InlineData("Multiplexing=true")]
+    [InlineData("multiplexing=TRUE")]
+    [InlineData("Multiplexing=false")]
+    public void Multiplexing_is_refused_by_name(string option)
+    {
+        var sentinel = Sentinel();
+        var whole = $"Host=db.internal;Database=packmoat;Username=packmoat;Password={sentinel};{option}";
+        var e = Assert.Throws<SettingsException>(() => PostgresConnectionString.Parse(whole));
+        Assert.StartsWith("PACKMOAT_DB must not set Multiplexing: ", e.Message);
+        AssertRedacted(e, sentinel, whole);
+    }
+
     [Theory]
     [InlineData("Persist Security Info=false")]
     [InlineData("Include Error Detail=false")]
     [InlineData("Log Parameters=false")]
     [InlineData("No Reset On Close=false")]
-    [InlineData("Multiplexing=false")]
     public void The_same_options_turned_off_are_accepted(string option) =>
         PostgresConnectionString.Parse($"Host=db.internal;Database=packmoat;Username=packmoat;Password=x;{option}");
 

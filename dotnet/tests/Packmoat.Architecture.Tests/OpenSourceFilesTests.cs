@@ -69,6 +69,34 @@ public class OpenSourceFilesTests
         Assert.Contains("https://github.com/Packmoat/packmoat/security/advisories/new", CoreRoot.Read("SECURITY.md"));
     }
 
+    [Fact]   // mutations: the scope section dropped; the 90-day disclosure sentence changed; a drafting comment left in
+    public void Security_policy_states_its_scope_and_disclosure_terms()
+    {
+        var text = Unix(CoreRoot.Read("SECURITY.md"));
+        Assert.Contains("## Scope", text);
+        Assert.Contains("Out of scope:", text);
+        Assert.Contains("We acknowledge your report within 5 business days", text);
+        Assert.Contains("If we have not released a fix 90 days after your report, you may publish your findings.", text);
+        Assert.DoesNotContain("<!--", text);
+        // Two decisions: no safe-harbour (legal) promise, and no word of a hosted service.
+        Assert.DoesNotContain("harbo", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("hosted", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]   // mutations: CODEOWNERS deleted; an issue form without its label; blank issues enabled; the DCO text dropped from the PR template
+    public void The_repository_has_code_owners_issue_forms_and_a_pull_request_template()
+    {
+        var config = Unix(CoreRoot.Read(".github", "ISSUE_TEMPLATE", "config.yml"));
+        Assert.StartsWith("blank_issues_enabled: false", config);
+        Assert.Contains("security/advisories/new", config);
+        Assert.Contains("labels: [\"bug\"]", CoreRoot.Read(".github", "ISSUE_TEMPLATE", "bug_report.yml"));
+        Assert.Contains("labels: [\"enhancement\"]", CoreRoot.Read(".github", "ISSUE_TEMPLATE", "feature_request.yml"));
+        var template = CoreRoot.Read(".github", "PULL_REQUEST_TEMPLATE.md");
+        Assert.Contains("git commit -s", template);
+        Assert.Contains("developercertificate.org", template);
+        Assert.Matches(@"(?m)^\*\s+@\S+\s*$", CoreRoot.Read(".github", "CODEOWNERS"));
+    }
+
     [Fact]
     public void Contributing_asks_for_a_DCO_sign_off()
     {
