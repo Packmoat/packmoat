@@ -101,6 +101,10 @@ public sealed partial class PostgresConnectionString
     {
         if (string.IsNullOrWhiteSpace(text)) throw SettingsException.Unset(Variable);
         if (IsUri(text)) throw new SettingsException($"{Variable} must be Key=Value pairs separated by ;, such as Host=…;Database=…;Username=…, not a postgresql:// address.");
+        // Multiplexing sends many commands over one shared connection, so a session lock would not be its holder's alone. Npgsql 11
+        // removed the option, so it would now be refused as an unknown option without its name: refuse it by name, set either way.
+        if (NamesMultiplexing(text))
+            throw new SettingsException($"{Variable} must not set Multiplexing: Npgsql no longer has it, and Packmoat's session locks need a session of their own.");
         var builder = Malformed(() => new NpgsqlConnectionStringBuilder(text), UnknownOption(text));
 
         if (builder.PersistSecurityInfo) throw Refused("Persist Security Info", "it keeps the password readable on an open connection");
@@ -108,9 +112,6 @@ public sealed partial class PostgresConnectionString
         if (builder.LogParameters) throw Refused("Log Parameters", "it writes parameter values to the log");
         if (builder.IncludeFailedBatchedCommand) throw Refused("Include Failed Batched Command", "it puts a failed statement's parameter values into the error");
         if (builder.NoResetOnClose) throw Refused("No Reset On Close", "a pooled connection would keep one user's session settings for the next");
-        // Multiplexing sends many commands over one shared connection, so a session lock is not its holder's alone (and
-        // the start's pooler check, which opens a connection outside the pool, could not open one).
-        if (builder.Multiplexing) throw Refused("Multiplexing", "it shares one connection's session among many commands, and Packmoat's session locks need a session of their own");
         if (string.IsNullOrWhiteSpace(builder.Host) || string.IsNullOrWhiteSpace(builder.Database) || string.IsNullOrWhiteSpace(builder.Username))
             throw new SettingsException($"{Variable} must name the Host, the Database and the Username.");
 
@@ -139,6 +140,19 @@ public sealed partial class PostgresConnectionString
             throw new SettingsException(unknownOption is null
                 ? $"{Variable} is not a valid PostgreSQL connection string."
                 : $"{Variable} is not a valid PostgreSQL connection string: it has an option Npgsql does not know, \"{unknownOption}\"{Hint(unknownOption)}.");
+        }
+    }
+
+    /// <summary>Whether <paramref name="text"/> has a Multiplexing pair (any case, any value); false when it does not parse at all.</summary>
+    private static bool NamesMultiplexing(string text)
+    {
+        try
+        {
+            return new DbConnectionStringBuilder { ConnectionString = text }.ContainsKey("Multiplexing");
+        }
+        catch (ArgumentException)
+        {
+            return false;
         }
     }
 

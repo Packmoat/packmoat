@@ -4,7 +4,7 @@ namespace Packmoat.Infrastructure.Tests;
 
 /// <summary>
 /// Each migration statement runs as its own command, so an error from any statement is thrown and rolls the migration back.
-/// Microsoft.Data.Sqlite does not report an error from a statement that follows an ADD COLUMN with a CHECK in the same command text,
+/// Microsoft.Data.Sqlite up to 10.0.15 did not report an error from a statement that follows an ADD COLUMN with a CHECK in the same command text,
 /// so migrations 8, 9, 13 and 14 (one command each before the per-statement rule) could have lost an error. Mutations each test kills are named on it.
 /// </summary>
 [Collection("sqlite-pools")]
@@ -43,14 +43,14 @@ public class MigrationStatementTests
     }
 
     [Fact]
-    public async Task Canary_the_library_does_not_report_an_error_after_a_checked_add_column_in_one_command()
+    public async Task Canary_the_library_now_reports_an_error_after_a_checked_add_column_in_one_command()
     {
-        // Pins the library behaviour the per-statement rule works around. If this starts throwing, the library changed: the per-statement rule still holds,
-        // but this canary and the comments that cite it can go.
+        // Microsoft.Data.Sqlite up to 10.0.15 did not report this error; 10.0.16 does. The per-statement rule still holds (it does not
+        // depend on the library), and this canary pins the fixed behaviour so a regression is seen.
         await using var t = new TestDb();
         await ExecAsync(t.Db, "CREATE TABLE t(a TEXT);");
-        await ExecAsync(t.Db, "ALTER TABLE t ADD COLUMN b TEXT CHECK(b IN ('x')); CREATE INDEX ix_t_missing ON t(missing);");   // no column 'missing'
-        Assert.Equal(1L, await ScalarAsync(t.Db, "SELECT COUNT(*) FROM pragma_table_info('t') WHERE name='b'"));
+        await Assert.ThrowsAsync<SqliteException>(() =>
+            ExecAsync(t.Db, "ALTER TABLE t ADD COLUMN b TEXT CHECK(b IN ('x')); CREATE INDEX ix_t_missing ON t(missing);"));   // no column 'missing'
         Assert.Equal(0L, await ScalarAsync(t.Db, "SELECT COUNT(*) FROM sqlite_master WHERE name='ix_t_missing'"));
     }
 

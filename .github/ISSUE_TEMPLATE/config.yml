@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Packmoat/packmoat/security/advisories/new
+    about: Do not open a public issue. Report it privately. See SECURITY.md.
+  - name: Read the docs
+    url: https://github.com/Packmoat/packmoat/tree/main/docs
+    about: Deployment guides, settings, upgrades and troubleshooting.

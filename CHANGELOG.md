@@ -4,6 +4,17 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Changed
+
+- Npgsql 11 (from 10). `PACKMOAT_DB` now refuses a `Multiplexing` option whatever its value, since Npgsql 11 removed it; `Multiplexing=true` was already refused. If your connection string says `Multiplexing=false`, delete that option before you upgrade.
+- Updated dependencies to their newest patch and minor releases: ASP.NET Core and Microsoft.Data.Sqlite 10.0.16, and Microsoft.IdentityModel.Validators 8.25.0. No other setting, command or database change.
+
+### Security
+
+- Microsoft.Bcl.Cryptography 10.0.16, which fixes a high-severity advisory (GHSA-jhxf-6qff-p2jg) in the 10.0.2 that the token validation library brought in.
+
 ## [0.1.0] - 2026-11-17
 
 First public release.

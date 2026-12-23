@@ -1,0 +1,13 @@
+# Code owners for Packmoat.
+# The last matching pattern wins.
+
+# Everything
+*                       @danielpmchugh
+
+# Parts where a mistake is most costly
+/.github/               @danielpmchugh
+/deploy/                @danielpmchugh
+/spec/                  @danielpmchugh
+/SECURITY.md            @danielpmchugh
+/LICENSE                @danielpmchugh
+/NOTICE                 @danielpmchugh

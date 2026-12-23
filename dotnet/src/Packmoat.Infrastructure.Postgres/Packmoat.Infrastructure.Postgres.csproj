@@ -12,7 +12,7 @@
   <ItemGroup>
     <!-- PostgreSQL licence (permissive, like MIT). A plain version, as everywhere here: NuGet resolves exactly it, and a missing version is
          an error (NU1603 with warnings as errors). Its one dependency on net10.0 is Microsoft.Extensions.Logging.Abstractions. -->
-    <PackageReference Include="Npgsql" Version="10.0.3" />
+    <PackageReference Include="Npgsql" Version="11.0.0" />
   </ItemGroup>
 
   <ItemGroup>
